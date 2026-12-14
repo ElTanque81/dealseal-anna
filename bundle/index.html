@@ -127,7 +127,14 @@
             </div>
           </div>
 
+          <fieldset class="field group clauses">
+            <legend data-i18n="clauses.legend">Extra clauses (optional)</legend>
+            <div class="clause-list" id="clause-list"></div>
+          </fieldset>
+
           <button type="submit" class="primary" id="go" data-i18n="go">Draft contract</button>
+          <p class="go-hint" id="go-hint"></p>
+          <button type="button" class="link ai" id="go-ai"><span class="ai-badge">AI</span> <span data-i18n="goAi">Write it with AI instead</span></button>
           <p id="status" class="status" role="status" aria-live="polite"></p>
         </form>
       </aside>
@@ -139,13 +146,20 @@
             <button type="button" class="tab" role="tab" data-view="email" data-i18n="tab.email">Email to client</button>
             <button type="button" class="tab" role="tab" data-view="summary" data-i18n="tab.summary">Plain summary</button>
           </nav>
-          <button type="button" class="copy-btn" id="copy-btn"></button>
+          <div class="doc-actions">
+            <button type="button" class="ghost small" id="undo-btn" data-i18n="doc.undo" hidden>Undo</button>
+            <button type="button" class="ghost small" id="download-btn" data-i18n="doc.download">Download .doc</button>
+            <button type="button" class="ghost small" id="print-btn" data-i18n="doc.print">Print / PDF</button>
+            <button type="button" class="copy-btn" id="copy-btn"></button>
+          </div>
         </div>
 
         <div class="doc-grid">
           <section class="check" id="check" hidden data-i18n-aria="check.title" aria-label="Check before sending">
             <h2 data-i18n="check.title">Check before sending</h2>
+            <p class="check-hint" data-i18n="check.localHint">Checked on your device: price, upfront payment, dates, scope and revisions.</p>
             <ul id="flags"></ul>
+            <button type="button" class="mini ai" id="deep-check"><span class="ai-badge">AI</span> <span data-i18n="check.deep">Deep check with AI</span></button>
           </section>
 
           <div class="doc-col">
@@ -167,6 +181,10 @@
               <p class="doc-meta" id="doc-meta"></p>
               <p class="edit-hint" data-i18n="sec.editHint">Click any text to edit it.</p>
               <div id="sections"></div>
+              <div class="add-clause" id="add-clause-row">
+                <label class="sr-only" for="add-clause" data-i18n="clauses.add">Add a clause</label>
+                <select id="add-clause"></select>
+              </div>
               <div class="signatures" id="signatures"></div>
             </article>
 
@@ -185,7 +203,7 @@
 
           <section class="assistant" id="assistant" hidden data-i18n-aria="assistant.title" aria-label="Ask DealSeal">
             <div class="assistant-head">
-              <h2 data-i18n="assistant.title">Ask DealSeal</h2>
+              <h2><span class="ai-badge">AI</span> <span data-i18n="assistant.title">Ask DealSeal</span></h2>
               <p class="assistant-hint" data-i18n="assistant.hint">Ask for any change in your own words.</p>
             </div>
             <ol class="chat-log" id="chat-log" aria-live="polite"></ol>

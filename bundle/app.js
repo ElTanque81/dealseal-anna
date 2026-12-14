@@ -1,8 +1,16 @@
 /**
  * DealSeal — Anna App bundle.
  *
- * Host APIs used (declared in manifest.json → ui.host_api):
- *   anna.llm.complete({ messages, systemPrompt, maxTokens, temperature })
+ * The core workflow runs on the device with no AI call: templates.js builds
+ * a complete contract, email and summary from the brief; clauses can be
+ * added and removed; the check runs in code; editing, copy, download and
+ * print are local. AI is an optional accelerator, used only when the user
+ * presses an AI button (marked "AI"): chat edits, section rewrites, the deep
+ * check, and drafting in languages without a local template.
+ *
+ * Host APIs used:
+ *   anna.llm.complete({ messages, systemPrompt, maxTokens, temperature, thinking })
+ *   anna.agent.session(...) for chat edits
  *   anna.storage.get({ key }) → { value }   /   anna.storage.set({ key, value })
  *   anna.window.set_title({ title })
  *
@@ -11,6 +19,7 @@
  */
 
 import { UI_LANGS, DOC_LANG_FOR_UI, UI_LANG_NAME, setUiLang, uiLang, detectUiLang, t } from "./i18n.js";
+import { LOCAL_LANGS, hasLocal, CLAUSES, buildLocal, clauseSection, clauseName, number } from "./templates.js";
 
 const SDK_URL = "/static/anna-apps/_sdk/latest/index.js";
 
@@ -58,6 +67,7 @@ const state = {
   view: "contract",
   busy: false,
   status: null,
+  undo: null, // snapshot before the last local change (clause added/removed, redraft)
 };
 
 /* ----------------------------------------------------------------- theme */
@@ -152,6 +162,8 @@ function renderUi() {
   $("#conn").title = t(state.anna ? "conn.on" : "conn.preview");
   renderProfile();
   renderModelFields();
+  renderClauseLabels();
+  renderGo();
   renderStatus();
   renderDoc();
   renderHistory();
@@ -258,29 +270,69 @@ Return exactly: {"heading":"...","body":"..."}`;
 /* ------------------------------------------------------------- the model */
 
 function completionText(res) {
-  const c = res && res.content;
+  if (!res) return "";
+  const c = res.content ?? res.message?.content ?? res.text;
   if (!c) return "";
-  if (Array.isArray(c)) return c.filter((x) => x.type === "text").map((x) => x.text).join("");
+  if (typeof c === "string") return c;
+  if (Array.isArray(c)) return c.filter((x) => x && (x.type === "text" || x.type === "output_text")).map((x) => x.text || "").join("");
   return c.text || "";
 }
 
+// The JSON object in a model answer; reasoning blocks, fences and text
+// around it are ignored.
 function extractJson(raw) {
-  const text = typeof raw === "string" ? raw : "";
-  const start = text.indexOf("{");
-  const end = text.lastIndexOf("}");
-  if (start === -1 || end <= start) throw new Error(t("err.noJson"));
-  return JSON.parse(text.slice(start, end + 1));
+  const text = String(typeof raw === "string" ? raw : "").replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/```(?:json)?/gi, "");
+  for (let start = text.indexOf("{"); start !== -1; start = text.indexOf("{", start + 1)) {
+    let depth = 0, inStr = false, esc = false;
+    for (let i = start; i < text.length; i++) {
+      const c = text[i];
+      if (inStr) { if (esc) esc = false; else if (c === "\\") esc = true; else if (c === '"') inStr = false; continue; }
+      if (c === '"') inStr = true;
+      else if (c === "{") depth++;
+      else if (c === "}" && --depth === 0) {
+        try { return JSON.parse(text.slice(start, i + 1)); } catch { break; }
+      }
+    }
+  }
+  throw new Error(t("err.noJson"));
+}
+
+/* Reasoning models count their thinking against maxTokens, so a small budget
+   can come back empty. Every call asks for thinking off, gets room, and an
+   empty or cut-off answer is retried once with a larger budget. */
+async function complete(req) {
+  const call = async (r) => {
+    try {
+      return await state.anna.llm.complete(r);
+    } catch (e) {
+      if ("thinking" in r && /thinking|unknown|invalid|schema|validation|unexpected/i.test(`${e?.code} ${e?.message}`)) {
+        const { thinking, ...rest } = r;
+        return await state.anna.llm.complete(rest);
+      }
+      throw e;
+    }
+  };
+  const first = { ...req, thinking: false, maxTokens: Math.max(req.maxTokens || 0, 2000) };
+  const res = await call(first);
+  const text = completionText(res);
+  if (text.trim() && res?.stopReason !== "maxTokens") return text;
+  try {
+    const again = completionText(await call({ ...first, maxTokens: Math.max(6000, first.maxTokens * 2) }));
+    if (again.trim()) return again;
+  } catch (e) {
+    if (!text.trim()) throw e;
+  }
+  return text;
 }
 
 async function ask(system, prompt, maxTokens) {
   if (!state.anna) return demoAnswer(prompt);
-  const res = await state.anna.llm.complete({
+  return complete({
     systemPrompt: system,
     messages: [{ role: "user", content: { type: "text", text: prompt } }],
     maxTokens,
     temperature: 0.4,
   });
-  return completionText(res);
 }
 
 function friendlyError(err) {
@@ -371,6 +423,32 @@ function localFlags(b, p) {
   return flags;
 }
 
+const LOCAL_FIX_FIELD = { noProfile: "#edit-profile", noPrice: "#price", noDeposit: "#deposit", datesOrder: "#deadline", vagueScope: "#scope", manyRevisions: "#revisions" };
+
+// The AI part of the check, only when the user asks for it.
+async function deepCheck() {
+  const r = state.result;
+  if (!r || state.busy) return;
+  if (!state.anna) return toast(t("status.needAnna"));
+  const btn = $("#deep-check");
+  btn.disabled = true;
+  btn.lastChild.textContent = ` ${t("check.deepRunning")}`;
+  const already = localFlags(r.brief, r.profile).map((f) => { const was = uiLang(); setUiLang("en"); const x = flagText(f); setUiLang(was); return x; });
+  try {
+    const ex = parseExtras(await ask(EXTRAS_SYSTEM, extrasPrompt(r.brief, r.profile, already), 1600));
+    r.flags = ex.flags;
+    r.deepChecked = true;
+    save(KEYS.history, state.history);
+    renderDoc();
+    toast(t(ex.flags.length ? "toast.deepDone" : "toast.deepNone"));
+  } catch (err) {
+    toast(t("toast.deepFailed", { reason: friendlyError(err) }));
+  } finally {
+    btn.disabled = false;
+    btn.lastChild.textContent = ` ${t("check.deep")}`;
+  }
+}
+
 const flagText = (f) => (f.local ? t(`flag.${f.id}`, f.vars) : f.issue);
 const flagFix = (f) => (f.local ? t(`flag.${f.id}Fix`, f.vars) : f.fix);
 
@@ -386,7 +464,34 @@ function renderForm() {
   dl.value = DOC_LANG_FOR_UI[uiLang()] || "English";
   cur.value = { de: "EUR", zh: "CNY", ru: "RUB", hi: "INR" }[uiLang()] || "EUR";
   $("#start").value = new Date().toISOString().slice(0, 10);
+  const box = $("#clause-list");
+  for (const id of CLAUSES) {
+    const label = document.createElement("label");
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.value = id;
+    const span = document.createElement("span");
+    span.dataset.clause = id;
+    label.append(cb, span);
+    box.append(label);
+  }
 }
+
+// Clause names in the interface language; button and hint follow the
+// contract language (instant local draft, or AI for other languages).
+function renderClauseLabels() {
+  const lang = DOC_LANG_FOR_UI[uiLang()] || "English";
+  for (const el of document.querySelectorAll("[data-clause]")) el.textContent = clauseName(el.dataset.clause, lang);
+}
+
+function renderGo() {
+  const local = hasLocal($("#doc-lang").value);
+  $("#go").textContent = t(local ? "go" : "goAiOnly");
+  $("#go-hint").textContent = local ? t("go.hintLocal") : t("go.hintAi", { langs: Object.keys(LOCAL_LANGS).join(", ") });
+  $("#go-ai").hidden = !local;
+}
+
+const pickedClauses = () => [...document.querySelectorAll("#clause-list input:checked")].map((i) => i.value);
 
 function renderModelFields() {
   const hourly = $("#model").value === "hourly";
@@ -410,6 +515,7 @@ function readBrief() {
     ip: $("#ip").value,
     docLang: $("#doc-lang").value,
     tone: $("#tone").value,
+    clauses: pickedClauses(),
   };
 }
 
@@ -430,7 +536,9 @@ function applyBrief(b) {
   set("#ip", b.ip);
   if (DOC_LANGUAGES.includes(b.docLang)) set("#doc-lang", b.docLang);
   set("#tone", b.tone);
+  for (const i of document.querySelectorAll("#clause-list input")) i.checked = (b.clauses || []).includes(i.value);
   renderModelFields();
+  renderGo();
 }
 
 function setStatus(key, vars = {}, isError = false) {
@@ -484,14 +592,44 @@ async function saveProfile() {
 
 /* -------------------------------------------------------------- generate */
 
-async function draft(e) {
-  e.preventDefault();
+// The free core workflow: the whole contract, email and summary are built on
+// the device from the brief, instantly and without any AI call.
+function draftLocal(brief, profile) {
+  const built = buildLocal(brief, profile, brief.clauses);
+  if (state.result) state.undo = { result: JSON.parse(JSON.stringify(state.result)) };
+  state.result = {
+    id: `d${Date.now().toString(36)}`,
+    at: Date.now(),
+    source: "local",
+    brief,
+    profile,
+    title: built.title,
+    sections: built.sections,
+    email: built.email,
+    summary: built.summary,
+    flags: [],
+    chat: [],
+  };
+  state.view = "contract";
+  renderDoc({ stamp: true });
+  if (matchMedia("(max-width: 760px)").matches) $(".room").scrollIntoView({ behavior: "smooth", block: "start" });
+  setStatus("status.doneLocal");
+  state.history = [state.result, ...state.history].slice(0, 20);
+  renderHistory();
+  save(KEYS.history, state.history);
+  save(KEYS.last, brief);
+}
+
+async function draft(e, { ai = false } = {}) {
+  e?.preventDefault();
   if (state.busy) return;
   const brief = readBrief();
   if (!brief.clientName) return setStatus("status.needClient", {}, true);
   if (!brief.scope) return setStatus("status.needScope", {}, true);
 
   const profile = { ...state.profile };
+  if (!ai && hasLocal(brief.docLang)) return draftLocal(brief, profile);
+  if (!state.anna) return setStatus("status.needAnna", {}, true);
   state.busy = true;
   $("#go").disabled = true;
   setStatus("status.drafting");
@@ -518,9 +656,19 @@ async function draft(e) {
   }
 
   const ex = extras.status === "fulfilled" ? extras.value : { email: { subject: "", body: "" }, summary: [], flags: [] };
+  if (state.result) state.undo = { result: JSON.parse(JSON.stringify(state.result)) };
+  // Optional clauses from the form are added locally where a template exists.
+  const extraSecs = brief.clauses.map((id) => clauseSection(id, brief.docLang)).filter(Boolean);
+  if (extraSecs.length) {
+    const sec = contract.value.sections;
+    const at = sec.findIndex((x) => x.id === "general");
+    sec.splice(at === -1 ? sec.length : at, 0, ...extraSecs);
+    contract.value.sections = number(sec);
+  }
   state.result = {
     id: `d${Date.now().toString(36)}`,
     at: Date.now(),
+    source: "ai",
     brief,
     profile,
     title: contract.value.title,
@@ -538,7 +686,7 @@ async function draft(e) {
   if (extras.status === "rejected") setStatus("status.extrasFailed", { reason: friendlyError(extras.reason) }, true);
   else setStatus("status.done");
 
-  state.history = [state.result, ...state.history.filter((h) => h.id !== state.result.id)].slice(0, 10);
+  state.history = [state.result, ...state.history.filter((h) => h.id !== state.result.id)].slice(0, 20);
   renderHistory();
   save(KEYS.history, state.history);
   save(KEYS.last, brief);
@@ -567,6 +715,9 @@ function renderDoc(opts = {}) {
   box.innerHTML = "";
   r.sections.forEach((sec, i) => box.append(renderSection(sec, i)));
   renderSignatures();
+  renderAddClause();
+  $("#undo-btn").hidden = !state.undo;
+  $("#deep-check").hidden = !!(r.flags || []).length || r.deepChecked;
 
   // Email and summary
   $("#email-subject").textContent = r.email.subject;
@@ -611,8 +762,9 @@ function renderSection(sec, i) {
   const tools = document.createElement("div");
   tools.className = "section-tools";
   tools.append(
-    miniButton(t("sec.simpler"), () => rewriteSection(i, "simpler")),
-    miniButton(t("sec.protect"), () => rewriteSection(i, "protect")),
+    aiButton(t("sec.simpler"), () => rewriteSection(i, "simpler")),
+    aiButton(t("sec.protect"), () => rewriteSection(i, "protect")),
+    miniButton(t("sec.remove"), () => removeSection(i)),
   );
 
   el.append(h, body, tools);
@@ -642,6 +794,100 @@ function renderSignatures() {
     return d;
   };
   box.append(party(t("sig.freelancer"), r.profile.name), party(t("sig.client"), r.brief.clientName));
+}
+
+// An action that calls the AI is marked, so the user always knows.
+function aiButton(label, fn) {
+  const b = miniButton("", fn);
+  b.classList.add("ai");
+  const badge = document.createElement("span");
+  badge.className = "ai-badge";
+  badge.textContent = "AI";
+  b.append(badge, document.createTextNode(` ${label}`));
+  return b;
+}
+
+/* ------------------------------------------------ local contract editing */
+
+function snapshot() {
+  state.undo = { result: JSON.parse(JSON.stringify(state.result)) };
+}
+
+function commitLocal(msgKey, vars) {
+  save(KEYS.history, state.history);
+  renderDoc();
+  toast(t(msgKey, vars));
+}
+
+function renderAddClause() {
+  const r = state.result;
+  const sel = $("#add-clause");
+  const row = $("#add-clause-row");
+  const present = new Set(r.sections.map((s) => s.id));
+  const avail = hasLocal(r.brief.docLang) ? CLAUSES.filter((id) => !present.has(`clause-${id}`)) : [];
+  row.hidden = !avail.length;
+  sel.innerHTML = "";
+  sel.add(new Option(`+ ${t("clauses.add")}`, ""));
+  for (const id of avail) sel.add(new Option(clauseName(id, r.brief.docLang), id));
+}
+
+function addClause(id) {
+  const r = state.result;
+  const sec = clauseSection(id, r.brief.docLang);
+  if (!sec) return;
+  snapshot();
+  const at = r.sections.findIndex((s) => s.id === "general");
+  r.sections.splice(at === -1 ? r.sections.length : at, 0, sec);
+  r.sections = number(r.sections);
+  r.brief.clauses = [...new Set([...(r.brief.clauses || []), id])];
+  commitLocal("toast.clauseAdded", { name: sec.heading });
+  const i = r.sections.findIndex((s) => s.id === sec.id);
+  document.querySelectorAll("#sections .section")[i]?.classList.add("flash");
+}
+
+function removeSection(i) {
+  const r = state.result;
+  const sec = r.sections[i];
+  snapshot();
+  r.sections.splice(i, 1);
+  r.sections = number(r.sections);
+  if (sec.id.startsWith("clause-")) r.brief.clauses = (r.brief.clauses || []).filter((c) => `clause-${c}` !== sec.id);
+  commitLocal("toast.sectionRemoved", { name: sec.heading.replace(/^\s*\d+[.)]\s*/, "") });
+}
+
+function undoLocal() {
+  if (!state.undo) return;
+  const prev = state.undo.result;
+  state.undo = null;
+  const i = state.history.findIndex((h) => h.id === prev.id);
+  if (i >= 0) state.history[i] = prev;
+  state.result = i >= 0 ? state.history[i] : prev;
+  commitLocal("toast.undone");
+}
+
+/* ------------------------------------------------------- local export */
+
+// A Word-compatible file built on the device (HTML that Word opens).
+function downloadDoc() {
+  const r = state.result;
+  if (!r) return;
+  const { html } = contractExport();
+  const doc = `<!doctype html><html><head><meta charset="utf-8"><title>${esc(r.title)}</title><style>body{font-family:Georgia,serif;font-size:12pt;line-height:1.5;max-width:42em;margin:2em auto}h1{font-size:18pt}h2{font-size:13pt;margin-top:1.4em}td{padding-right:40px}</style></head><body>${html}<p style="margin-top:2em;font-size:9pt;color:#666">${esc(t("disclaimer"))}</p></body></html>`;
+  const blob = new Blob(["\ufeff", doc], { type: "application/msword" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `${(r.title || "contract").replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "")}-${(r.brief.clientName || "").replace(/[^\p{L}\p{N}]+/gu, "-")}.doc`;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  toast(t("toast.downloaded"));
+}
+
+function printDoc() {
+  if (!state.result) return;
+  if (state.view !== "contract") { state.view = "contract"; renderDoc(); }
+  try { window.print(); } catch { toast(t("toast.printFailed")); }
 }
 
 function miniButton(label, fn) {
@@ -681,7 +927,10 @@ function renderFlags() {
     fix.textContent = flagFix(f);
     li.append(lvl, issue, fix);
     const target = !f.local && !f.done && f.section ? r.sections.findIndex((s) => s.id === f.section) : -1;
-    if (target >= 0) li.append(miniButton(t("check.fix"), () => rewriteSection(target, "fix", f.aiIndex, li)));
+    if (target >= 0) li.append(aiButton(t("check.fix"), () => rewriteSection(target, "fix", f.aiIndex, li)));
+    // A local flag is fixed in the form: jump to the field, then redraft (free).
+    const field = f.local && LOCAL_FIX_FIELD[f.id];
+    if (field) li.append(miniButton(t("check.goToField"), () => { const el = $(field); el.scrollIntoView({ block: "center" }); el.focus({ preventScroll: true }); }));
     ul.append(li);
   }
 }
@@ -1166,7 +1415,14 @@ async function boot() {
   $("#theme").addEventListener("click", () => save(KEYS.theme, applyTheme(THEMES[$("#theme").dataset.theme || "auto"].next)));
   $("#ui-lang").addEventListener("change", (e) => changeUiLang(e.target.value));
   $("#model").addEventListener("change", renderModelFields);
-  $("#brief").addEventListener("submit", draft);
+  $("#brief").addEventListener("submit", (e) => draft(e));
+  $("#go-ai").addEventListener("click", () => draft(null, { ai: true }));
+  $("#doc-lang").addEventListener("change", renderGo);
+  $("#add-clause").addEventListener("change", (e) => { if (e.target.value) addClause(e.target.value); });
+  $("#undo-btn").addEventListener("click", undoLocal);
+  $("#download-btn").addEventListener("click", downloadDoc);
+  $("#print-btn").addEventListener("click", printDoc);
+  $("#deep-check").addEventListener("click", deepCheck);
   $("#edit-profile").addEventListener("click", openProfile);
   $("#profile-form").addEventListener("submit", (e) => { e.preventDefault(); saveProfile(); });
   $("#p-cancel").addEventListener("click", () => $("#profile-dialog").close());
@@ -1198,7 +1454,7 @@ async function boot() {
   if (last) applyBrief({ ...last, start: last.start || $("#start").value });
   else $("#doc-lang").value = DOC_LANG_FOR_UI[uiLang()] || "English";
 
-  if (!state.anna) setStatus("status.preview");
+  if (!state.anna) setStatus("status.previewLocal");
   renderUi();
 }
 

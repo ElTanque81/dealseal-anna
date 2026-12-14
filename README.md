@@ -8,27 +8,35 @@ An Anna App that drafts freelance contracts, a cover email to the client and a c
 
 ## What it does
 
-Freelancers often start work on a handshake, then lose money on unpaid deposits, endless revisions and scope creep. DealSeal turns a short brief into a complete, plain-language contract in under a minute.
+Freelancers often start work on a handshake, then lose money on unpaid deposits, endless revisions and scope creep. DealSeal turns a short brief into a complete, plain-language contract in under a second.
 
-- **Complete contract in sections.** Parties, scope, timeline, payment, revisions, ownership, confidentiality, termination, liability and governing law, with signature lines for both sides.
-- **No invented facts.** The model only uses names, amounts and dates from the brief. Anything missing becomes a visible placeholder like `[CLIENT ADDRESS]`.
-- **Revise by chatting.** "Ask DealSeal" takes any change in plain words: add a clause, change the deposit, drop a section, shorten everything, rewrite the email. The request goes to an Anna agent session together with the deal facts and the current contract (including hand edits). The model answers with structured section changes; the app applies them, renumbers the sections, highlights what changed, lists changed amounts and dates, and keeps an undo for the latest change.
+### Free core workflow, on the device, without AI
+
+- **Complete contract from clause templates.** Parties, scope, timeline, payment, revisions, ownership, confidentiality, termination, liability and governing law, with signature lines for both sides. Templates exist in English, German, Chinese, Russian and Hindi, with fixed-price, milestone and hourly variants, three ownership options, and a balanced or a "protect me more" tone.
+- **Exact numbers, no invented facts.** Price, upfront amount, due days, late fee and dates come from the brief and are formatted for the contract language. Anything missing becomes a visible placeholder like `[CLIENT ADDRESS]`.
+- **Clause library.** Add expenses and travel, 30 days of bug fixes, rush work, a cancellation fee, force majeure or subcontracting, in the form or later from the contract. Remove any section. Sections are renumbered, and the last change can be undone.
 - **Edit in place.** Every heading and paragraph can be edited directly; edits are saved.
-- **Safe rewrites.** "Simpler" and "Protect me more" rewrite one section. The result is checked in code: if it drops or changes an amount, percentage or date, it is retried once with a warning and otherwise refused.
-- **Check before sending.** Local rules flag a missing price, no upfront payment, a deadline before the start date, a vague scope and too many revision rounds. The model adds up to four deal-specific risks, each with "Fix in contract", which rewrites the right section.
-- **Cover email and plain summary** for the client, in the contract language.
-- **Copy with formatting.** Headings, lists and signature lines paste cleanly into Word or Google Docs.
-- **Your details** (name, role, country, payment terms) are saved once and used in every contract.
-- **Five interface languages** (English, German, Chinese, Russian, Hindi) and **14 contract languages**.
-- **History** of the last 10 contracts, light and dark mode.
+- **Check before sending.** Code rules flag a missing price, no upfront payment, a deadline before the start date, a vague scope, too many revision rounds and missing personal details, with a jump to the field to fix it.
+- **Cover email and plain summary** for the client, built from the same facts.
+- **Export.** Copy with formatting (pastes cleanly into Word or Google Docs), download a Word file, or print / save as PDF.
+- **Your details** are saved once; **history** keeps the last 20 contracts. Five interface languages, light and dark mode.
+
+### AI as an accelerator, only when asked
+
+Every AI action is marked with an **AI** badge and runs only when the user presses it. No AI call happens on load or while drafting.
+
+- **Revise by chatting** ("Ask DealSeal"): add a clause, change the deposit, drop a section, shorten everything. The app applies the model's section changes, renumbers, highlights what changed, lists changed amounts and dates, and keeps an undo.
+- **Section rewrites** ("Simpler", "Protect me more"), checked in code: a rewrite that drops or changes an amount, percentage or date is retried once and otherwise refused.
+- **Deep check:** up to four deal-specific risks, each with "Fix in contract".
+- **Nine more contract languages** (Spanish, French, Italian, Portuguese, Dutch, Polish, Turkish, Japanese, Korean), and "Write it with AI instead" for any language.
 
 DealSeal drafts contracts, it is not a lawyer. The app says so on every contract.
 
-## How AI is used
+## How it works
 
-Drafting runs two `anna.llm.complete` calls in parallel: one writes the contract as JSON sections, the other writes the email, the summary and the risk flags. Splitting them keeps each answer short enough not to be cut off and lets the contract show even if the extras fail. Section rewrites send the deal facts plus one section and an instruction, and the app verifies the numbers before accepting the result.
+`bundle/templates.js` is the local contract engine: it builds the contract, the email and the summary from the brief and the user's profile, and provides the optional clauses. It has no dependencies and makes no network calls.
 
-Chat edits use `anna.agent.session` (submode `auto`, a system prompt with the editing rules and the JSON answer format, no tools). The session keeps the conversation on the server; every run streams back, and every terminal state is handled: streamed text, `task_complete`, `task_cancelled` (the Stop button calls `session.cancel`), error frames, `empty_completion` (retried once) and expired sessions (replaced once). If no agent session is available for the user, the same request goes to `anna.llm.complete` with the recent turns included, so the chat keeps working. Your details, the last brief and the history are stored per user with `anna.storage`.
+AI calls go through one helper built for reasoning models: it asks for `thinking: false`, gives each call at least 2,000 output tokens and retries an empty or cut-off answer once with a larger budget. Chat edits use `anna.agent.session` (submode `auto`, no tools) and fall back to `anna.llm.complete` if no agent session is available. Your details, the last brief and the history are stored per user with `anna.storage`.
 
 ## Project layout
 
@@ -39,6 +47,7 @@ Chat edits use `anna.agent.session` (submode `auto`, a system prompt with the ed
 | `bundle/index.html` | UI |
 | `bundle/style.css` | Styles, light and dark |
 | `bundle/app.js` | App logic, prompts, checks, storage |
+| `bundle/templates.js` | Local contract engine: clause templates in five languages, optional clauses, email and summary |
 | `bundle/i18n.js` | Interface texts in five languages |
 | `bundle/icon.svg`, `logo.svg` | Window icon and store logo (source) |
 | `docs/` | Logo PNGs and store screenshots |
@@ -51,7 +60,7 @@ No backend and no Executa: everything runs in the Anna iframe.
 ```bash
 npm install
 npm run validate
-npm run dev:mock          # local harness with a canned answer
+npm run dev:mock          # local harness; drafting works without any model
 anna-app login --host https://anna.partners
 npm run dev               # local harness against the real Anna model
 ```

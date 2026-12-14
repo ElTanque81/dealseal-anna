@@ -2,7 +2,7 @@
   "schema": 4,
   "required_executas": [],
   "optional_executas": [],
-  "system_prompt_addendum": "The user has the DealSeal app open. It drafts freelance contracts, a cover email to the client and a risk check, and lets the user revise the contract by chatting with the AI inside the app. If the user asks for a contract or a change, suggest the app window, or help directly in plain language without inventing names, amounts or dates. Remind them that this is not legal advice.",
+  "system_prompt_addendum": "The user has the DealSeal app open. It drafts freelance contracts, a cover email and a risk check on the device from clause templates, with no AI call; optional AI features revise the contract by chat, rewrite sections and run a deeper risk check. If the user asks for a contract or a change, suggest the app window, or help directly in plain language without inventing names, amounts or dates. Remind them that this is not legal advice.",
   "tags": [
     "contracts",
     "freelance",
